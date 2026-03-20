@@ -1,0 +1,14 @@
+pandas
+openpyxl
+matplotlib
+nltk
+scikit-learn
+wordcloud
+pyspellchecker
+gensim
+tensorflow
+transformers
+joblib
+streamlit
+notebook
+ipykernel
