@@ -2,15 +2,12 @@ import streamlit as st
 import pandas as pd
 import joblib
 import plotly.express as px
-from transformers import pipeline, AutoModelForSeq2SeqLM, AutoTokenizer
-from sklearn.feature_extraction.text import TfidfVectorizer
-from sklearn.metrics.pairwise import cosine_similarity
+from transformers import pipeline
+from sentence_transformers import SentenceTransformer
+from groq import Groq
 import numpy as np
 import torch
-try:
-    from nltk.corpus import stopwords
-except:
-    pass
+from sklearn.metrics.pairwise import cosine_similarity
 
 # --- Page Configuration ---
 st.set_page_config(page_title='Insurance Analytics Platform', layout='wide', page_icon='🚀')
@@ -36,38 +33,37 @@ def load_models():
     # Zero-shot pipeline
     zero_shot = pipeline("zero-shot-classification", model="facebook/bart-large-mnli")
     
-    # Generative LLM for Synthesis (FLAN-T5 is great for local instruction following)
-    gen_model_name = "google/flan-t5-base"
-    gen_tokenizer = AutoTokenizer.from_pretrained(gen_model_name)
-    gen_model = AutoModelForSeq2SeqLM.from_pretrained(gen_model_name)
+    # Semantic Search Model (Multilingual)
+    embed_model = SentenceTransformer("paraphrase-multilingual-MiniLM-L12-v2")
     
-    return lr_star, lr_sent, tfidf, zero_shot, gen_tokenizer, gen_model
+    return lr_star, lr_sent, tfidf, zero_shot, embed_model
 
 @st.cache_resource
-def build_rag_retriever(_df):
-    """Build a TF-IDF retrieval system over the corrected French text"""
+def build_rag_embeddings(_df, _embed_model):
+    """Build a Semantic Search system using Sentence Embeddings"""
     df_clean = _df.dropna(subset=['avis_cor', 'assureur']).copy()
-    if len(df_clean) > 5000:
-        df_clean = df_clean.sample(5000, random_state=42)
+    # Sampling for performance (embeddings take more time than TF-IDF)
+    if len(df_clean) > 3000:
+        df_clean = df_clean.sample(3000, random_state=42)
     df_clean = df_clean.reset_index(drop=True)
     
-    try:
-        fr_stops = list(stopwords.words('french'))
-    except:
-        fr_stops = 'english'
-        
-    vectorizer = TfidfVectorizer(stop_words=fr_stops, max_features=3000)
-    tfidf_matrix = vectorizer.fit_transform(df_clean['avis_cor'])
-    return vectorizer, tfidf_matrix, df_clean
+    # Pre-compute embeddings for all reviews
+    with st.spinner("Calculating semantic embeddings for reviews..."):
+        embeddings = _embed_model.encode(df_clean['avis_cor'].tolist(), show_progress_bar=False)
+    
+    return embeddings, df_clean
 
 # --- Load Everything ---
 with st.spinner("Loading AI models..."):
     df = load_data()
-    lr_star, lr_sent, tfidf, zero_shot, gen_tokenizer, gen_model = load_models()
-    rag_vectorizer, tfidf_matrix, df_rag = build_rag_retriever(df)
+    lr_star, lr_sent, tfidf, zero_shot, embed_model = load_models()
+    review_embeddings, df_rag = build_rag_embeddings(df, embed_model)
 
 # --- Sidebar Navigation ---
 st.sidebar.title("🚀 Navigation")
+st.sidebar.markdown("---")
+# Groq API Key input in sidebar
+groq_api_key = st.sidebar.text_input("Groq API Key", type="password", help="Enter your Groq API Key to enable AI synthesis.")
 st.sidebar.markdown("---")
 page = st.sidebar.radio("Select a Module:", [
     "📊 Insurer Dashboard", 
@@ -158,6 +154,7 @@ elif page == "🔮 Prediction & Analysis":
                 st.markdown("### 🧠 Explanation")
                 st.write("Prediction based on the vocabulary of the text using a trained Logistic Regression model and a Zero-shot BART classifier.")
 
+
 # ==========================================
 # PAGE 3: ASK THE REVIEWS (RAG & QA)
 # ==========================================
@@ -169,52 +166,71 @@ elif page == "💬 Ask the Reviews (RAG)":
     specific_insurer = st.selectbox("Restrict search to an insurer:", ["All"] + sorted(df_rag['assureur'].unique()))
     
     if st.button("Search & Answer", type="primary"):
-        if query.strip():
+        if not groq_api_key:
+            st.error("Please enter your Groq API Key in the sidebar to use this feature.")
+        elif query.strip():
             with st.spinner("Synthesizing answer from reviews..."):
-                # 1. Retrieval
+                # 1. Semantic Retrieval
                 if specific_insurer != "All":
                     mask = df_rag['assureur'] == specific_insurer
                     curr_df = df_rag[mask].reset_index(drop=True)
-                    curr_matrix = rag_vectorizer.transform(curr_df['avis_cor'])
+                    curr_embeddings = review_embeddings[mask.values]
                 else:
                     curr_df = df_rag
-                    curr_matrix = tfidf_matrix
+                    curr_embeddings = review_embeddings
                 
-                q_vec = rag_vectorizer.transform([query])
-                sims = cosine_similarity(q_vec, curr_matrix).flatten()
-                top_idx = sims.argsort()[-3:][::-1] # Réduit à 3 avis pour éviter la saturation
-                
-                if len(top_idx) > 0 and sims[top_idx[0]] > 0:
-                    retrieved = curr_df.iloc[top_idx]
-                    context = " ".join(retrieved['avis_cor'].tolist())
-                    
-                    # Prompt optimisé pour la synthèse (Instruction-first)
-                    prompt = (
-                        f"Consigne : Résume les points principaux des avis clients suivants en une seule phrase courte et claire pour répondre à la question.\n"
-                        f"Question : {query}\n"
-                        f"Avis : {context}\n"
-                        f"Résumé synthétique :"
-                    )
-                    
-                    inputs = gen_tokenizer(prompt, return_tensors="pt", truncation=True, max_length=512)
-                    with torch.no_grad():
-                        outputs = gen_model.generate(
-                            **inputs, 
-                            max_new_tokens=60, # Plus court pour forcer la synthèse
-                            do_sample=True,    # Active la "créativité" pour éviter le copier-coller
-                            top_p=0.9, 
-                            temperature=0.7,   # Un peu de liberté pour reformuler
-                            repetition_penalty=3.0
-                        )
-                    
-                    answer = gen_tokenizer.decode(outputs[0], skip_special_tokens=True)
-
-                    st.markdown("### 🤖 AI Synthesis")
-                    st.info(f"**{answer}**")
-                    
-                    st.markdown("### 📚 Top Sources")
-                    for i, row in retrieved.head(3).iterrows():
-                        with st.expander(f"Review for {row['assureur']} ({row['note']}⭐)"):
-                            st.write(f"**Text:** {row['avis_cor']}")
+                if len(curr_df) == 0:
+                    st.warning(f"No reviews found for {specific_insurer}.")
                 else:
-                    st.error("No relevant reviews found.")
+                    # Encode the query
+                    q_vec = embed_model.encode([query])
+                    
+                    # Compute similarities
+                    sims = cosine_similarity(q_vec, curr_embeddings).flatten()
+                    top_idx = sims.argsort()[-5:][::-1] # Augmenté à 5 avis pour plus de contexte
+                    
+                    if len(top_idx) > 0 and sims[top_idx[0]] > 0.25:
+                        retrieved = curr_df.iloc[top_idx]
+                        context = "\n".join([f"- {row['avis_cor']}" for _, row in retrieved.iterrows()])
+                        
+                        # Initialize Groq client
+                        client = Groq(api_key=groq_api_key)
+                        
+                        # System prompt pour un comportement pro
+                        system_prompt = "Tu es un expert en analyse de satisfaction client dans le secteur de l'assurance. Ton rôle est de synthétiser les avis clients pour répondre de manière précise, honnête et concise."
+                        
+                        # User prompt optimisé
+                        user_prompt = f"""En te basant uniquement sur les avis clients suivants, réponds à la question posée.
+                        Si les avis ne contiennent pas la réponse, dis-le poliment.
+
+                        Question : {query}
+
+                        Avis clients :
+                        {context}
+
+                        Réponse synthétique (en français) :"""
+                        
+                        try:
+                            completion = client.chat.completions.create(
+                                model="llama-3.3-70b-versatile",
+                                messages=[
+                                    {"role": "system", "content": system_prompt},
+                                    {"role": "user", "content": user_prompt}
+                                ],
+                                temperature=0.5,
+                                max_tokens=200
+                            )
+                            
+                            answer = completion.choices[0].message.content
+
+                            st.markdown("### 🤖 AI Synthesis")
+                            st.success(answer)
+                            
+                            st.markdown("### 📚 Top Sources")
+                            for i, row in retrieved.head(3).iterrows():
+                                with st.expander(f"Review for {row['assureur']} ({row['note']}⭐)"):
+                                    st.write(f"**Text:** {row['avis_cor']}")
+                        except Exception as e:
+                            st.error(f"Error with Groq API: {e}")
+                    else:
+                        st.error("No relevant reviews found for your question.")
